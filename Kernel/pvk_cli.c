@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
     const double t0 = now();
     pvk_doc *doc = NULL;
     pvk_doc_info info;
-    pvk_status status = pvk_open(argv[1], &doc, &info);
+    pvk_status status = pvk_open(argv[1], NULL, NULL, &doc, &info);
     if (status != PVK_OK) {
         printf("%-28s FAILED open (%d): %s\n", name, status, pvk_last_error());
         return 1;
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     pvk_mesh first, fine;
     int done = 0;
     const unsigned budget = info.face_count / 8 > 1500 ? info.face_count / 8 : 1500;
-    status = pvk_tessellate(doc, 0.001, 0.35, budget, &first, &done);
+    status = pvk_tessellate(doc, 0.001, 0.35, budget, NULL, NULL, &first, &done);
     const double tFirst = now() - t0;
     if (status != PVK_OK) {
         printf("%-28s FAILED first batch: %s\n", name, pvk_last_error());
@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     fine.vertices = NULL;
     fine.indices = NULL;
     if (!done) {
-        status = pvk_tessellate(doc, 0.001, 0.35, 0, &fine, &done);
+        status = pvk_tessellate(doc, 0.001, 0.35, 0, NULL, NULL, &fine, &done);
         if (status != PVK_OK) {
             printf("%-28s FAILED full mesh: %s\n", name, pvk_last_error());
             return 1;

@@ -15,6 +15,8 @@
 #include <IGESCAFControl_Reader.hxx>
 #endif
 #include <IMeshTools_Parameters.hxx>
+#include <Message_ProgressIndicator.hxx>
+#include <Message_ProgressScope.hxx>
 #include <NCollection_DataMap.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 #include <OSD_Parallel.hxx>
@@ -39,6 +41,8 @@
 #include <XCAFPrs_Style.hxx>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -63,6 +67,44 @@ bool hasSuffix(const std::string &s, const char *suffix) {
     const size_t n = std::strlen(suffix);
     return lower.size() >= n && lower.compare(lower.size() - n, n, suffix) == 0;
 }
+
+// Hands OpenCascade's own account of how far it is to the app, a few times a
+// second, and tells OpenCascade to stop when the app says so.
+class Progress : public Message_ProgressIndicator {
+    DEFINE_STANDARD_RTTI_INLINE(Progress, Message_ProgressIndicator)
+public:
+    Progress(pvk_progress function, void *context, int stage)
+        : myFunction(function), myContext(context), myStage(stage) {}
+
+    bool Cancelled() const { return myCancelled.load(); }
+
+    // For a stage OpenCascade gives no account of.
+    void Tell(double fraction) {
+        if (myFunction && myFunction(myStage, fraction, myContext)) myCancelled.store(true);
+    }
+
+protected:
+    bool UserBreak() override { return myCancelled.load(); }
+
+    void Show(const Message_ProgressScope &, const bool) override {
+        if (!myFunction) return;
+        // Tessellation reports from many threads: one at a time, the others skip.
+        std::unique_lock<std::mutex> lock(myMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        const double t = now();
+        if (t - myLast < 0.05) return;
+        myLast = t;
+        if (myFunction(myStage, GetPosition(), myContext)) myCancelled.store(true);
+    }
+
+private:
+    pvk_progress myFunction;
+    void *myContext;
+    int myStage;
+    std::atomic<bool> myCancelled{false};
+    std::mutex myMutex;
+    double myLast = 0;
+};
 
 // How many faces go into one tessellator call (see pvk_tessellate).
 const size_t kFacesPerMeshCall = 1000;
@@ -135,11 +177,16 @@ const char *pvk_version(void) { return "OpenCascade " OCC_VERSION_COMPLETE; }
 
 const char *pvk_last_error(void) { return gLastError.c_str(); }
 
-pvk_status pvk_open(const char *path, pvk_doc **out_doc, pvk_doc_info *out_info) {
+pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
+                    pvk_doc **out_doc, pvk_doc_info *out_info) {
     *out_doc = nullptr;
     std::memset(out_info, 0, sizeof(*out_info));
     gLastError.clear();
     try {
+        occ::handle<Progress> parsing = new Progress(progress, context, 0);
+        occ::handle<Progress> building = new Progress(progress, context, 1);
+        parsing->Tell(0);
+        if (parsing->Cancelled()) return PVK_ERR_CANCELLED;
         occ::handle<TDocStd_Document> document = new TDocStd_Document("BinXCAF");
         const std::string file(path);
         const double t0 = now();
@@ -155,7 +202,9 @@ pvk_status pvk_open(const char *path, pvk_doc **out_doc, pvk_doc_info *out_info)
                 return PVK_ERR_READ;
             }
             t1 = now();
-            if (!reader.Transfer(document)) {
+            const bool built = reader.Transfer(document, building->Start());
+            if (building->Cancelled()) return PVK_ERR_CANCELLED;
+            if (!built) {
                 gLastError = "No geometry could be built from the file.";
                 return PVK_ERR_TRANSFER;
             }
@@ -175,7 +224,9 @@ pvk_status pvk_open(const char *path, pvk_doc **out_doc, pvk_doc_info *out_info)
                 return PVK_ERR_READ;
             }
             t1 = now();
-            if (!reader.Transfer(document)) {
+            const bool built = reader.Transfer(document, building->Start());
+            if (building->Cancelled()) return PVK_ERR_CANCELLED;
+            if (!built) {
                 gLastError = "No geometry could be built from the file.";
                 return PVK_ERR_TRANSFER;
             }
@@ -247,10 +298,12 @@ pvk_status pvk_open(const char *path, pvk_doc **out_doc, pvk_doc_info *out_info)
 }
 
 pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angular_deflection,
-                          uint32_t face_budget, pvk_mesh *out_mesh, int *out_done) {
+                          uint32_t face_budget, pvk_progress progress, void *context,
+                          pvk_mesh *out_mesh, int *out_done) {
     std::memset(out_mesh, 0, sizeof(*out_mesh));
     gLastError.clear();
     try {
+        occ::handle<Progress> meshing = new Progress(progress, context, 2);
         const double t0 = now();
         // The next batch of parts: at least one, then until the face budget is used.
         TopoDS_Compound batch;
@@ -278,17 +331,23 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
             size_t chunkFaces = kFacesPerMeshCall;
             if (const char *env = std::getenv("PVK_CHUNK")) chunkFaces = (size_t)std::atol(env);
             if (chunkFaces == 0) {
-                BRepMesh_IncrementalMesh mesher(batch, params);
+                BRepMesh_IncrementalMesh mesher(batch, params, meshing->Start());
             } else {
                 NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faces;
                 TopExp::MapShapes(batch, TopAbs_FACE, faces);
-                for (int first = 1; first <= faces.Extent(); first += (int)chunkFaces) {
+                Message_ProgressScope whole(meshing->Start(), "faces", faces.Extent());
+                for (int first = 1; first <= faces.Extent() && whole.More(); first += (int)chunkFaces) {
                     TopoDS_Compound chunk;
                     builder.MakeCompound(chunk);
                     const int last = std::min(faces.Extent(), first + (int)chunkFaces - 1);
                     for (int i = first; i <= last; ++i) builder.Add(chunk, faces(i));
-                    BRepMesh_IncrementalMesh mesher(chunk, params);
+                    BRepMesh_IncrementalMesh mesher(chunk, params, whole.Next(last - first + 1));
                 }
+            }
+            if (meshing->Cancelled()) {
+                // Parts are taken again from the start by a later call.
+                doc->nextPart = 0;
+                return PVK_ERR_CANCELLED;
             }
         }
         const double t1 = now();
