@@ -41,7 +41,7 @@ typedef int (*pvk_progress)(int stage, double fraction, void *context);
 
 typedef struct {
     double read_seconds;     // parsing the file
-    double transfer_seconds; // building exact geometry (B-Rep) and the product tree
+    double transfer_seconds; // building exact geometry (B-Rep) and the product tree, without repairing it
     int32_t root_count;      // free shapes in the document
     int32_t solid_count;     // unique solids
     int32_t face_count;      // unique faces
@@ -50,8 +50,8 @@ typedef struct {
     double bbox_max[3];
 } pvk_doc_info;
 
-// One flat triangle soup for the whole model, already placed in assembly
-// coordinates. Vertices are interleaved: position (3 floats), normal
+// One flat triangle soup for the parts handed over by one call, already
+// placed in assembly coordinates. Vertices are interleaved: position (3 floats), normal
 // (3 floats, of the exact surface; all zero where none could be worked out), colour (4 bytes RGBA, as the screen takes them; alpha 0 where
 // the file gives the part no colour) = 28 bytes.
 typedef struct {
@@ -61,8 +61,8 @@ typedef struct {
     uint32_t index_count;
     uint32_t triangle_count;
     uint32_t face_instance_count;
-    uint32_t faces_without_mesh; // faces the tessellator could not triangulate (final batch only)
-    double mesh_seconds;         // tessellation
+    uint32_t faces_without_mesh; // faces the tessellator could not triangulate, in the whole document (last piece only)
+    double mesh_seconds;         // waiting for the parts of this piece (repair and tessellation)
     double extract_seconds;      // normals + copying into the buffers
 } pvk_mesh;
 
@@ -76,14 +76,19 @@ PVK_EXPORT const char *pvk_last_error(void);
 PVK_EXPORT pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
                                pvk_doc **out_doc, pvk_doc_info *out_info);
 
-// Repairs and tessellates the next batch of parts and returns every triangle
-// available so far, so the app can draw a first frame while the rest is still
-// being computed. (The bodies of a STEP file are not repaired by pvk_open: each
-// is repaired here, on all cores, when its part's turn comes.) `face_budget` limits the batch (0 = everything that is left);
-// `*out_done` becomes 1 when the whole document is tessellated.
+// Makes the document's parts ready to draw and hands over the triangles of
+// those that became ready since the last call, so that the app can draw the
+// first parts while the rest are still being made. The first call starts the
+// making of every part on all cores, the largest first: each part's bodies
+// are repaired (the bodies of a STEP file are not repaired by pvk_open) and
+// then tessellated. A call returns when parts with at least `face_budget`
+// faces are ready, or when everything is; with 0 it waits for everything and
+// returns it in one piece. `*out_done` becomes 1 with the last piece. The
+// order in which parts come is by size and by chance, not the file's.
 // `relative_deflection` is the allowed chord error as a fraction of the
-// model's bounding-box diagonal; `angular_deflection` is in radians.
-// `progress` may be NULL.
+// model's bounding-box diagonal; `angular_deflection` is in radians; both are
+// taken from the first call. `progress` may be NULL; stopped through it, the
+// call returns PVK_ERR_CANCELLED and the document can only be closed.
 PVK_EXPORT pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection,
                                      double angular_deflection, uint32_t face_budget,
                                      pvk_progress progress, void *context,

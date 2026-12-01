@@ -52,6 +52,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <chrono>
 #include <cmath>
@@ -59,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -193,8 +195,6 @@ struct Repair {
     TopoDS_Shape fixed;                          // null until repaired
     // For every face of the repaired shape, the face of `shape` it came from.
     std::unordered_map<const void *, TopoDS_Shape> origin;
-    int group = 0;                               // repairs that share anything are in one group
-    uint32_t faces = 0;                          // how much work it is, roughly
     bool done = false;
 };
 
@@ -283,7 +283,7 @@ struct Part {
     uint32_t faceCount = 0;
     std::vector<Piece> pieces;
     std::vector<TopoDS_Face> loose;
-    bool ready = false; // repaired and tessellated
+    bool ready = false; // repaired and tessellated (written by the making thread, read under the document's lock)
 };
 
 void findPieces(const TopoDS_Shape &shape, const std::unordered_map<const void *, int> &repairOf, Part &part) {
@@ -327,17 +327,128 @@ void drawnFaces(const Part &part, const std::vector<Repair> &repairs, std::vecto
 
 } // namespace
 
+// Tells OpenCascade's algorithms to stop, from whichever thread they run on.
+class Stopper : public Message_ProgressIndicator {
+    DEFINE_STANDARD_RTTI_INLINE(Stopper, Message_ProgressIndicator)
+public:
+    explicit Stopper(const std::atomic<bool> &stop) : myStop(stop) {}
+
+protected:
+    bool UserBreak() override { return myStop.load(); }
+    void Show(const Message_ProgressScope &, const bool) override {}
+
+private:
+    const std::atomic<bool> &myStop;
+};
+
 struct pvk_doc {
     occ::handle<TDocStd_Document> document;
     TopoDS_Compound all; // every free shape, for the bounding box and counts
     double diagonal = 0;
-    // Unique parts in document order, and how many of them are tessellated.
+    // Unique parts in document order.
     std::vector<Part> parts;
     std::unordered_map<const void *, size_t> partOf; // by the part's shape
-    size_t nextPart = 0;
     // The bodies the reader left unrepaired (none for IGES, or when the reader repaired them itself).
     std::vector<Repair> repairs;
+    // What can be made at the same time: parts that share nothing. Parts that share a
+    // body, a face, an edge or a point are one task (repairing and tessellating write
+    // into them). The largest first: the whole is done when its largest part is.
+    std::vector<std::vector<size_t>> tasks;
+
+    // The making (pvk_tessellate): one thread hands the tasks to all cores and
+    // lists each part as it becomes ready; the caller takes them from the list.
+    std::thread maker;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<size_t> finished; // ready and not yet handed out
+    size_t made = 0;              // parts ready so far
+    bool makerDone = false;
+    bool started = false;
+    std::atomic<bool> stop{false};
+    IMeshTools_Parameters meshing;
+    uint32_t missing = 0; // faces without triangles, so far
+
+    ~pvk_doc() {
+        stop.store(true);
+        if (maker.joinable()) maker.join();
+    }
 };
+
+namespace {
+
+// Makes one part ready to draw: repairs its bodies, then tessellates it. Never throws.
+void makePart(pvk_doc *doc, Part &part, const Message_ProgressRange &progress) {
+    try {
+        Message_ProgressScope scope(progress, nullptr, (double)part.pieces.size() + 1);
+        for (const Piece &piece : part.pieces) {
+            if (!scope.More()) return;
+            repair(doc->repairs[piece.repair], scope.Next());
+        }
+        if (!scope.More()) return;
+        NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faces;
+        for (const Piece &piece : part.pieces) TopExp::MapShapes(doc->repairs[piece.repair].fixed, TopAbs_FACE, faces);
+        for (const TopoDS_Face &face : part.loose) faces.Add(face);
+        // The tessellator keeps about 110 KB of working memory per face until
+        // its call returns, so it is fed a limited number of faces at a time.
+        size_t chunkFaces = kFacesPerMeshCall;
+        if (const char *env = std::getenv("PVK_CHUNK")) chunkFaces = (size_t)std::atol(env);
+        if (chunkFaces == 0) chunkFaces = (size_t)std::max(faces.Extent(), 1);
+        BRep_Builder builder;
+        Message_ProgressScope meshing(scope.Next(), nullptr, (double)std::max(faces.Extent(), 1));
+        for (int first = 1; first <= faces.Extent() && meshing.More(); first += (int)chunkFaces) {
+            TopoDS_Compound chunk;
+            builder.MakeCompound(chunk);
+            const int last = std::min(faces.Extent(), first + (int)chunkFaces - 1);
+            for (int i = first; i <= last; ++i) builder.Add(chunk, faces(i));
+            BRepMesh_IncrementalMesh mesher(chunk, doc->meshing, meshing.Next(last - first + 1));
+        }
+        if (!meshing.More()) return;
+        // Exact surface normals, once per face.
+        for (int i = 1; i <= faces.Extent(); ++i) {
+            const TopoDS_Face &face = TopoDS::Face(faces(i));
+            TopLoc_Location loc;
+            const occ::handle<Poly_Triangulation> &tri = BRep_Tool::Triangulation(face, loc);
+            if (!tri.IsNull() && tri->NbTriangles() > 0) BRepLib_ToolTriangulatedShape::ComputeNormals(face, tri);
+        }
+    } catch (...) {
+        // The part is shown as far as it got.
+    }
+}
+
+// The making thread: every task on whichever core is free, each part listed when it is ready.
+void makeAll(pvk_doc *doc) {
+    try {
+        occ::handle<Stopper> stopper = new Stopper(doc->stop);
+        // One share of the progress for each task, handed out here: the tasks run on other threads.
+        Message_ProgressScope whole(stopper->Start(), nullptr, (double)std::max<size_t>(doc->tasks.size(), 1));
+        std::vector<Message_ProgressRange> shares;
+        shares.reserve(doc->tasks.size());
+        for (size_t t = 0; t < doc->tasks.size(); ++t) shares.push_back(whole.Next());
+        OSD_Parallel::For(0, (int)doc->tasks.size(), [&](int t) {
+            Message_ProgressScope share(shares[t], nullptr, (double)doc->tasks[t].size());
+            for (size_t index : doc->tasks[t]) {
+                if (!share.More()) return;
+                makePart(doc, doc->parts[index], share.Next());
+                if (doc->stop.load()) return;
+                {
+                    std::lock_guard<std::mutex> lock(doc->mutex);
+                    doc->parts[index].ready = true;
+                    doc->finished.push_back(index);
+                    ++doc->made;
+                }
+                doc->changed.notify_all();
+            }
+        });
+    } catch (...) {
+    }
+    {
+        std::lock_guard<std::mutex> lock(doc->mutex);
+        doc->makerDone = true;
+    }
+    doc->changed.notify_all();
+}
+
+} // namespace
 
 extern "C" {
 
@@ -476,31 +587,40 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
             }
         }
         for (Part &part : doc->parts) findPieces(part.shape, repairOf, part);
-        // Two bodies that share a face, an edge or a point must not be repaired at the
-        // same time (the repair writes into them): such bodies get one group.
+        // What can be made at the same time: parts that share nothing (see `tasks`).
         {
-            std::vector<int> parent(doc->repairs.size());
-            for (size_t i = 0; i < parent.size(); ++i) parent[i] = (int)i;
-            auto root = [&](int i) {
+            std::vector<size_t> parent(doc->parts.size());
+            for (size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+            auto root = [&](size_t i) {
                 while (parent[i] != i) i = parent[i] = parent[parent[i]];
                 return i;
             };
-            std::unordered_map<const void *, int> owner;
-            std::vector<bool> used(doc->repairs.size(), false);
-            for (const Part &part : doc->parts) {
-                for (const Piece &piece : part.pieces) used[piece.repair] = true;
-            }
-            for (size_t i = 0; i < doc->repairs.size(); ++i) {
-                if (!used[i]) continue;
+            std::unordered_map<const void *, size_t> owner;
+            for (size_t i = 0; i < doc->parts.size(); ++i) {
                 NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> inside;
-                TopExp::MapShapes(doc->repairs[i].shape, inside, false, false);
+                TopExp::MapShapes(doc->parts[i].shape, inside, false, false);
                 for (int k = 1; k <= inside.Extent(); ++k) {
-                    if (inside(k).ShapeType() == TopAbs_FACE) ++doc->repairs[i].faces;
-                    const auto first = owner.emplace(inside(k).TShape().get(), (int)i);
-                    if (!first.second) parent[root((int)i)] = root(first.first->second);
+                    const auto first = owner.emplace(inside(k).TShape().get(), i);
+                    if (!first.second) parent[root(i)] = root(first.first->second);
                 }
             }
-            for (size_t i = 0; i < doc->repairs.size(); ++i) doc->repairs[i].group = root((int)i);
+            std::unordered_map<size_t, size_t> taskOf;
+            std::vector<uint64_t> work;
+            for (size_t i = 0; i < doc->parts.size(); ++i) {
+                const auto place = taskOf.emplace(root(i), doc->tasks.size());
+                if (place.second) {
+                    doc->tasks.emplace_back();
+                    work.push_back(0);
+                }
+                doc->tasks[place.first->second].push_back(i);
+                work[place.first->second] += doc->parts[i].faceCount;
+            }
+            std::vector<size_t> order(doc->tasks.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return work[a] != work[b] ? work[a] > work[b] : a < b; });
+            std::vector<std::vector<size_t>> sorted;
+            for (size_t i : order) sorted.push_back(std::move(doc->tasks[i]));
+            doc->tasks = std::move(sorted);
         }
 
         out_info->read_seconds = t1 - t0;
@@ -527,125 +647,66 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
                           uint32_t face_budget, pvk_progress progress, void *context,
                           pvk_mesh *out_mesh, int *out_done) {
     std::memset(out_mesh, 0, sizeof(*out_mesh));
+    if (out_done) *out_done = 0;
     gLastError.clear();
     try {
-        occ::handle<Progress> meshing = new Progress(progress, context, 2);
         const double t0 = now();
-        // The next batch of parts: at least one, then until the face budget is used.
-        TopoDS_Compound batch;
-        BRep_Builder builder;
-        builder.MakeCompound(batch);
-        uint32_t batchFaces = 0;
-        const size_t firstPart = doc->nextPart;
-        while (doc->nextPart < doc->parts.size() &&
-               (face_budget == 0 || batchFaces == 0 || batchFaces < face_budget)) {
-            batchFaces += doc->parts[doc->nextPart].faceCount;
-            ++doc->nextPart;
+        if (!doc->started) {
+            doc->started = true;
+            doc->meshing.Deflection = std::max(doc->diagonal * relative_deflection, 1e-6);
+            doc->meshing.Angle = angular_deflection;
+            doc->meshing.Relative = false;
+            doc->meshing.InParallel = true;
+            doc->maker = std::thread(makeAll, doc);
         }
-        const bool done = doc->nextPart >= doc->parts.size();
-        if (out_done) *out_done = done ? 1 : 0;
-
-        // The batch's bodies are repaired first, on all cores: one task per group
-        // of bodies that share something, the largest groups first.
+        // Waits for parts to become ready: for all of them, or for as many as the budget asks.
+        std::vector<bool> fresh(doc->parts.size(), false);
+        uint32_t freshFaces = 0;
+        bool done = false, any = false, stopped = false;
+        double madeShare = 1;
         {
-            occ::handle<Progress> repairing = new Progress(progress, context, 1);
-            std::unordered_map<int, std::vector<int>> byGroup;
-            for (size_t p = firstPart; p < doc->nextPart; ++p) {
-                for (const Piece &piece : doc->parts[p].pieces) {
-                    Repair &repair = doc->repairs[piece.repair];
-                    if (repair.done) continue;
-                    std::vector<int> &group = byGroup[repair.group];
-                    if (std::find(group.begin(), group.end(), piece.repair) == group.end()) group.push_back(piece.repair);
+            std::unique_lock<std::mutex> lock(doc->mutex);
+            for (;;) {
+                for (size_t index : doc->finished) {
+                    fresh[index] = true;
+                    freshFaces += doc->parts[index].faceCount;
+                    any = true;
                 }
-            }
-            std::vector<std::vector<int>> tasks;
-            for (auto &entry : byGroup) tasks.push_back(std::move(entry.second));
-            // The largest first: the batch is done when its largest body is, so that one must not start last.
-            auto work = [&](const std::vector<int> &task) {
-                uint64_t faces = 0;
-                for (int index : task) faces += doc->repairs[index].faces;
-                return faces;
-            };
-            std::sort(tasks.begin(), tasks.end(), [&](const std::vector<int> &a, const std::vector<int> &b) {
-                const uint64_t fa = work(a), fb = work(b);
-                return fa != fb ? fa > fb : a.front() < b.front();
-            });
-            // One share of the progress for each task, handed out here: the tasks run on other threads.
-            Message_ProgressScope whole(repairing->Start(), "repair", (double)std::max<size_t>(tasks.size(), 1));
-            std::vector<Message_ProgressRange> shares;
-            shares.reserve(tasks.size());
-            for (size_t t = 0; t < tasks.size(); ++t) shares.push_back(whole.Next());
-            const bool debug = std::getenv("PVK_DEBUG") != nullptr;
-            std::vector<double> seconds(tasks.size(), 0);
-            const double started = now();
-            OSD_Parallel::For(0, (int)tasks.size(), [&](int t) {
-                const double from = now();
-                Message_ProgressScope share(shares[t], nullptr, (double)tasks[t].size());
-                for (int index : tasks[t]) {
-                    if (!share.More()) return;
-                    repair(doc->repairs[index], share.Next());
+                doc->finished.clear();
+                if (doc->makerDone) {
+                    done = true;
+                    break;
                 }
-                seconds[t] = now() - from;
-            });
-            if (debug && !tasks.empty()) {
-                double sum = 0, longest = 0;
-                size_t most = 0;
-                for (size_t t = 0; t < tasks.size(); ++t) {
-                    sum += seconds[t];
-                    longest = std::max(longest, seconds[t]);
-                    most = std::max(most, tasks[t].size());
+                if (any && face_budget != 0 && freshFaces >= face_budget) break;
+                if (progress) {
+                    // Until the first part is ready the work is mostly repairing bodies.
+                    const int stage = doc->made == 0 ? 1 : 2;
+                    const double fraction = doc->parts.empty() ? 0 : (double)doc->made / (double)doc->parts.size();
+                    lock.unlock();
+                    stopped = progress(stage, fraction, context) != 0;
+                    lock.lock();
+                    if (stopped) break;
                 }
-                std::fprintf(stderr, "  repair: %zu bodies in %zu tasks (largest task %zu bodies), %.2f s of work, longest task %.2f s, took %.2f s\n",
-                             doc->repairs.size(), tasks.size(), most, sum, longest, now() - started);
+                doc->changed.wait_for(lock, std::chrono::milliseconds(50));
             }
-            if (repairing->Cancelled()) {
-                doc->nextPart = firstPart;
-                return PVK_ERR_CANCELLED;
-            }
+            if (!doc->parts.empty()) madeShare = (double)doc->made / (double)doc->parts.size();
         }
-        for (size_t p = firstPart; p < doc->nextPart; ++p) {
-            for (const Piece &piece : doc->parts[p].pieces) builder.Add(batch, doc->repairs[piece.repair].fixed);
-            for (const TopoDS_Face &face : doc->parts[p].loose) builder.Add(batch, face);
+        // What is handed over now is triangles: said also for a file so small that it was never asked about.
+        if (!stopped && any && progress) {
+            stopped = progress(2, madeShare, context) != 0;
         }
-        IMeshTools_Parameters params;
-        params.Deflection = std::max(doc->diagonal * relative_deflection, 1e-6);
-        params.Angle = angular_deflection;
-        params.Relative = false;
-        params.InParallel = true;
-        if (batchFaces > 0) {
-            // The tessellator keeps about 110 KB of working memory per face
-            // until its call returns, so one call over a 25,000-face assembly
-            // peaks near 3 GB. Feeding it a limited number of faces at a time
-            // bounds that; faces inside a chunk are still meshed in parallel.
-            size_t chunkFaces = kFacesPerMeshCall;
-            if (const char *env = std::getenv("PVK_CHUNK")) chunkFaces = (size_t)std::atol(env);
-            if (chunkFaces == 0) {
-                BRepMesh_IncrementalMesh mesher(batch, params, meshing->Start());
-            } else {
-                NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faces;
-                TopExp::MapShapes(batch, TopAbs_FACE, faces);
-                Message_ProgressScope whole(meshing->Start(), "faces", faces.Extent());
-                for (int first = 1; first <= faces.Extent() && whole.More(); first += (int)chunkFaces) {
-                    TopoDS_Compound chunk;
-                    builder.MakeCompound(chunk);
-                    const int last = std::min(faces.Extent(), first + (int)chunkFaces - 1);
-                    for (int i = first; i <= last; ++i) builder.Add(chunk, faces(i));
-                    BRepMesh_IncrementalMesh mesher(chunk, params, whole.Next(last - first + 1));
-                }
-            }
-            if (meshing->Cancelled()) {
-                // The batch is taken again by a later call.
-                doc->nextPart = firstPart;
-                return PVK_ERR_CANCELLED;
-            }
+        if (stopped || doc->stop.load()) {
+            // Nothing more can be made from this document.
+            doc->stop.store(true);
+            if (doc->maker.joinable()) doc->maker.join();
+            return PVK_ERR_CANCELLED;
         }
-        for (size_t p = firstPart; p < doc->nextPart; ++p) doc->parts[p].ready = true;
+        if (done && doc->maker.joinable()) doc->maker.join();
+        if (out_done) *out_done = done ? 1 : 0;
         const double t1 = now();
 
         // Pass 1: list every face of every part instance, with its colour.
         std::vector<FaceInstance> items;
-        std::vector<TopoDS_Face> uniqueFaces;
-        std::unordered_set<const void *> seen;
         uint32_t vertexCount = 0, indexCount = 0, missing = 0;
         for (XCAFPrs_DocumentExplorer ex(doc->document, XCAFPrs_DocumentExplorerFlags_OnlyLeafNodes);
              ex.More(); ex.Next()) {
@@ -654,7 +715,7 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
             TopoDS_Shape part = XCAFDoc_ShapeTool::GetShape(node.RefLabel);
             if (part.IsNull()) continue;
             const auto known = doc->partOf.find(part.TShape().get());
-            if (known == doc->partOf.end() || !doc->parts[known->second].ready) continue;
+            if (known == doc->partOf.end() || !fresh[known->second]) continue;
             std::vector<DrawnFace> drawn;
             drawnFaces(doc->parts[known->second], doc->repairs, drawn);
             // The part as this label has it may stand elsewhere than the one first met.
@@ -693,16 +754,8 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
                 vertexCount += (uint32_t)tri->NbNodes();
                 indexCount += (uint32_t)tri->NbTriangles() * 3;
                 items.push_back(item);
-                if (seen.insert(tri.get()).second) uniqueFaces.push_back(face);
             }
         }
-
-        // Exact surface normals, once per unique face.
-        OSD_Parallel::For(0, (int)uniqueFaces.size(), [&](int i) {
-            TopLoc_Location loc;
-            const occ::handle<Poly_Triangulation> &tri = BRep_Tool::Triangulation(uniqueFaces[i], loc);
-            BRepLib_ToolTriangulatedShape::ComputeNormals(uniqueFaces[i], tri);
-        });
 
         // Pass 2: fill the buffers.
         uint8_t *vertices = (uint8_t *)std::malloc((size_t)std::max(vertexCount, 1u) * PVK_VERTEX_STRIDE);
@@ -760,7 +813,8 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
         out_mesh->index_count = indexCount;
         out_mesh->triangle_count = indexCount / 3;
         out_mesh->face_instance_count = (uint32_t)items.size();
-        out_mesh->faces_without_mesh = done ? missing : 0;
+        doc->missing += missing;
+        out_mesh->faces_without_mesh = done ? doc->missing : 0;
         out_mesh->mesh_seconds = t1 - t0;
         out_mesh->extract_seconds = t2 - t1;
         return PVK_OK;
