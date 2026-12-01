@@ -32,6 +32,10 @@ Kernel/build-framework.sh <ios|sim|macos>   # PVKernel.framework, in .deps/out/<
 
 `Kernel/run-mac.sh` builds the framework for the Mac and runs every `.step` file in `.deps/samples/` through it with `Kernel/pvk_cli.c`, a quick check without a phone.
 
+## How a STEP file is read
+
+OpenCascade's STEP reader repairs every body right after building it (curves missing on surfaces, gaps, wrong orientation), one body after the other on one core. On a large assembly that is nine tenths of the time before the first triangle. PVKernel asks the reader to leave the bodies as they come and repairs each one itself, just before it is tessellated, on all cores, with OpenCascade's own repair and the settings the reader would have used. The triangles are the same as with the reader's repair (compared on ten public files; `PVK_REPAIR_IN_READER=1` in the environment brings the reader's way back, for such a comparison). OpenCascade is not changed for this; how it is done is described in `Kernel/PVKernel.cpp`, "Repairing the shapes of a STEP file".
+
 ## Using your own build in the app
 
 `PVKernel.framework` sits in the app's `Frameworks` folder, apart from the app's own code. A build of yours with the same six functions can take its place: replace the framework inside the app and sign the app again with your own developer identity. The interface in `PVKernel.h` is all the app relies on.

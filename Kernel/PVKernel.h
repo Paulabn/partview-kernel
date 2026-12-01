@@ -32,8 +32,11 @@ typedef enum {
 // `fraction` runs from 0 to 1 within the stage, as OpenCascade counts it:
 // for stage 1 that is by the file's structure, not by time (measured on a
 // 20 MB assembly: it stays below 0.03 for the whole stage and then jumps to
-// 1), so it is no use for a progress bar. Return non-zero to stop the work;
-// the call that was running then returns PVK_ERR_CANCELLED.
+// 1), so it is no use for a progress bar. Stage 1 is told twice: by pvk_open
+// while the bodies are built, and by pvk_tessellate while the bodies of its
+// batch are repaired (most of the work on a large STEP file; the fraction then
+// counts repaired bodies). Return non-zero to stop the work; the call that was
+// running then returns PVK_ERR_CANCELLED.
 typedef int (*pvk_progress)(int stage, double fraction, void *context);
 
 typedef struct {
@@ -73,9 +76,10 @@ PVK_EXPORT const char *pvk_last_error(void);
 PVK_EXPORT pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
                                pvk_doc **out_doc, pvk_doc_info *out_info);
 
-// Tessellates the next batch of parts and returns every triangle available so
-// far, so the app can draw a first frame while the rest is still being
-// computed. `face_budget` limits the batch (0 = everything that is left);
+// Repairs and tessellates the next batch of parts and returns every triangle
+// available so far, so the app can draw a first frame while the rest is still
+// being computed. (The bodies of a STEP file are not repaired by pvk_open: each
+// is repaired here, on all cores, when its part's turn comes.) `face_budget` limits the batch (0 = everything that is left);
 // `*out_done` becomes 1 when the whole document is tessellated.
 // `relative_deflection` is the allowed chord error as a fraction of the
 // model's bounding-box diagonal; `angular_deflection` is in radians.

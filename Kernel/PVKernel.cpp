@@ -4,11 +4,13 @@
 // the Open CASCADE exception, like the library it is linked with.
 #include "PVKernel.h"
 
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepLib_ToolTriangulatedShape.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <BndLib_Add3dCurve.hxx>
 #include <Bnd_Box.hxx>
 #include <Geom_Surface.hxx>
 #ifndef PVK_NO_IGES
@@ -21,7 +23,11 @@
 #include <NCollection_IndexedDataMap.hxx>
 #include <OSD_Parallel.hxx>
 #include <Poly_Triangulation.hxx>
+#include <Resource_Manager.hxx>
 #include <STEPCAFControl_Reader.hxx>
+#include <ShapeProcess.hxx>
+#include <ShapeProcess_Operator.hxx>
+#include <ShapeProcess_ShapeContext.hxx>
 #include <Standard_Failure.hxx>
 #include <Standard_Version.hxx>
 #include <NCollection_Sequence.hxx>
@@ -33,12 +39,16 @@
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
 #include <XCAFPrs.hxx>
 #include <XCAFPrs_DocumentExplorer.hxx>
 #include <XCAFPrs_Style.hxx>
+#include <XSAlgo_ShapeProcessor.hxx>
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +59,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -159,6 +170,161 @@ void collectFaceColors(const TDF_Label &label, const XCAFPrs_Style &inherited, F
     }
 }
 
+// ---- Repairing the shapes of a STEP file, later and on all cores ----
+//
+// A STEP reader repairs every body right after building it (missing curves on
+// surfaces, gaps, wrong orientation: OpenCascade's "FixShape"), one after the
+// other on one core. Measured on the trial's ten files, that is 90 to 95 % of
+// the time between reading the file and the first triangle. The bodies do not
+// depend on each other, so here the reader is told to leave them as they are,
+// and each is repaired just before it is tessellated, on all cores, with the
+// very settings the reader would have used.
+//
+// How the reader is told: it runs whatever operations its flags name on each
+// body. One operation OpenCascade offers and this kernel never uses
+// ("SplitCommonVertex") is registered here first, as an operation that only
+// writes down the body and the settings; OpenCascade's own registration of
+// that name then finds it taken and is skipped. The real repair stays what it
+// is in OpenCascade and is run through the same class the reader uses.
+
+struct Repair {
+    TopoDS_Shape shape;                          // as built from the file
+    XSAlgo_ShapeProcessor::ParameterMap settings; // what the reader would have repaired it with
+    TopoDS_Shape fixed;                          // null until repaired
+    // For every face of the repaired shape, the face of `shape` it came from.
+    std::unordered_map<const void *, TopoDS_Shape> origin;
+    int group = 0;                               // repairs that share anything are in one group
+    uint32_t faces = 0;                          // how much work it is, roughly
+    bool done = false;
+};
+
+const char *const kNoteOperation = "SplitCommonVertex";
+
+// Where the reader's bodies are written down while one file is transferred.
+thread_local std::vector<Repair> *gNoted = nullptr;
+
+class NoteForRepair : public ShapeProcess_Operator {
+    DEFINE_STANDARD_RTTI_INLINE(NoteForRepair, ShapeProcess_Operator)
+public:
+    bool Perform(const occ::handle<ShapeProcess_Context> &context, const Message_ProgressRange &) override {
+        occ::handle<ShapeProcess_ShapeContext> shapes = occ::down_cast<ShapeProcess_ShapeContext>(context);
+        if (!gNoted || shapes.IsNull() || shapes->Shape().IsNull()) return false;
+        Repair repair;
+        repair.shape = shapes->Shape();
+        const occ::handle<Resource_Manager> &resources = shapes->ResourceManager();
+        if (!resources.IsNull()) {
+            for (int reference = 1; reference >= 0; --reference) { // the user's values over the defaults
+                for (XSAlgo_ShapeProcessor::ParameterMap::Iterator it(resources->GetMap(reference != 0)); it.More(); it.Next()) {
+                    repair.settings.Bind(it.Key(), it.Value());
+                }
+            }
+        }
+        gNoted->push_back(repair);
+        return false; // nothing was changed
+    }
+};
+
+// True if the reader can be told to leave the repair to us.
+bool canRepairLater() {
+    static const bool registered = ShapeProcess::RegisterOperator(kNoteOperation, new NoteForRepair);
+    return registered && !std::getenv("PVK_REPAIR_IN_READER");
+}
+
+// Repairs one body. Never throws: a body that cannot be repaired stays as it came.
+// Stopped through `progress`, the body counts as not repaired.
+void repair(Repair &repair, const Message_ProgressRange &progress) {
+    if (repair.done) return;
+    repair.done = true;
+    repair.fixed = repair.shape;
+    for (TopExp_Explorer fx(repair.shape, TopAbs_FACE); fx.More(); fx.Next()) {
+        repair.origin.emplace(fx.Current().TShape().get(), fx.Current());
+    }
+    try {
+        XSAlgo_ShapeProcessor processor(repair.settings);
+        ShapeProcess::OperationsFlags operations;
+        operations.set(ShapeProcess::Operation::FixShape);
+        Message_ProgressScope scope(progress, nullptr, 1);
+        const TopoDS_Shape fixed = processor.ProcessShape(repair.shape, operations, scope.Next());
+        if (scope.UserBreak()) {
+            repair.done = false;
+            repair.fixed.Nullify();
+            repair.origin.clear();
+            return;
+        }
+        if (fixed.IsNull()) return;
+        repair.fixed = fixed;
+        // A face the repair replaced: what stands in its place came from it. The
+        // repair's account is by shape without its place in the body.
+        const occ::handle<ShapeProcess_ShapeContext> context = processor.GetContext();
+        if (context.IsNull()) return;
+        const auto &replaced = context->Map();
+        if (replaced.IsEmpty()) return;
+        for (TopExp_Explorer fx(repair.shape, TopAbs_FACE); fx.More(); fx.Next()) {
+            const TopoDS_Shape *instead = replaced.Seek(fx.Current().Located(TopLoc_Location()));
+            if (!instead || instead->IsNull()) continue;
+            for (TopExp_Explorer nx(*instead, TopAbs_FACE); nx.More(); nx.Next()) {
+                repair.origin[nx.Current().TShape().get()] = fx.Current();
+            }
+        }
+    } catch (...) {
+        repair.fixed = repair.shape;
+    }
+}
+
+// A body of a part: which repair it is, and the body as it stands in the part.
+struct Piece {
+    int repair;
+    TopoDS_Shape placed;
+};
+
+// One part of the document: its bodies, and faces that belong to no body the reader would have repaired.
+struct Part {
+    TopoDS_Shape shape;
+    uint32_t faceCount = 0;
+    std::vector<Piece> pieces;
+    std::vector<TopoDS_Face> loose;
+    bool ready = false; // repaired and tessellated
+};
+
+void findPieces(const TopoDS_Shape &shape, const std::unordered_map<const void *, int> &repairOf, Part &part) {
+    const auto found = repairOf.find(shape.TShape().get());
+    if (found != repairOf.end()) {
+        part.pieces.push_back({found->second, shape});
+        return;
+    }
+    if (shape.ShapeType() == TopAbs_FACE) {
+        part.loose.push_back(TopoDS::Face(shape));
+        return;
+    }
+    if (shape.ShapeType() > TopAbs_FACE) return;
+    for (TopoDS_Iterator child(shape); child.More(); child.Next()) findPieces(child.Value(), repairOf, part);
+}
+
+// A face of a part as it is drawn, and the face of the file it stands for (colours are given to those).
+struct DrawnFace {
+    TopoDS_Face face;
+    TopoDS_Shape original;
+};
+
+void drawnFaces(const Part &part, const std::vector<Repair> &repairs, std::vector<DrawnFace> &out) {
+    for (const Piece &piece : part.pieces) {
+        const Repair &repair = repairs[piece.repair];
+        // The body stands in the part moved, and perhaps turned inside out, against how it was repaired.
+        const TopLoc_Location move = piece.placed.Location() * repair.shape.Location().Inverted();
+        const bool turned = piece.placed.Orientation() != repair.shape.Orientation();
+        for (TopExp_Explorer fx(repair.fixed, TopAbs_FACE); fx.More(); fx.Next()) {
+            DrawnFace drawn;
+            TopoDS_Shape face = fx.Current().Moved(move);
+            if (turned) face.Reverse();
+            drawn.face = TopoDS::Face(face);
+            const auto origin = repair.origin.find(fx.Current().TShape().get());
+            if (origin != repair.origin.end()) drawn.original = origin->second.Moved(move);
+            out.push_back(drawn);
+        }
+    }
+    for (const TopoDS_Face &face : part.loose) out.push_back({face, face});
+}
+
 } // namespace
 
 struct pvk_doc {
@@ -166,9 +332,11 @@ struct pvk_doc {
     TopoDS_Compound all; // every free shape, for the bounding box and counts
     double diagonal = 0;
     // Unique parts in document order, and how many of them are tessellated.
-    std::vector<TopoDS_Shape> parts;
-    std::vector<uint32_t> partFaces;
+    std::vector<Part> parts;
+    std::unordered_map<const void *, size_t> partOf; // by the part's shape
     size_t nextPart = 0;
+    // The bodies the reader left unrepaired (none for IGES, or when the reader repaired them itself).
+    std::vector<Repair> repairs;
 };
 
 extern "C" {
@@ -188,6 +356,9 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
         parsing->Tell(0);
         if (parsing->Cancelled()) return PVK_ERR_CANCELLED;
         occ::handle<TDocStd_Document> document = new TDocStd_Document("BinXCAF");
+        std::vector<Repair> noted;
+        // Before the first reader exists: its making registers OpenCascade's own operations.
+        const bool later = canRepairLater();
         const std::string file(path);
         const double t0 = now();
         double t1 = t0;
@@ -224,7 +395,15 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
                 return PVK_ERR_READ;
             }
             t1 = now();
+            if (later) {
+                ShapeProcess::OperationsFlags operations;
+                operations.set(ShapeProcess::Operation::SplitCommonVertex);
+                reader.SetShapeProcessFlags(operations);
+                gNoted = &noted;
+            }
+            struct Forget { ~Forget() { gNoted = nullptr; } } forget;
             const bool built = reader.Transfer(document, building->Start());
+            gNoted = nullptr;
             if (building->Cancelled()) return PVK_ERR_CANCELLED;
             if (!built) {
                 gLastError = "No geometry could be built from the file.";
@@ -245,8 +424,18 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
             if (!shape.IsNull()) builder.Add(doc->all, shape);
         }
 
+        // The box of all edges and points. (The box of the surfaces needs their
+        // curves on the surfaces, which an unrepaired body may lack: it comes out endless.)
         Bnd_Box box;
-        BRepBndLib::Add(doc->all, box, false);
+        for (TopExp_Explorer ex(doc->all, TopAbs_EDGE); ex.More(); ex.Next()) {
+            const TopoDS_Edge &edge = TopoDS::Edge(ex.Current());
+            double first = 0, last = 0;
+            if (BRep_Tool::Curve(edge, first, last).IsNull()) continue;
+            BndLib_Add3dCurve::Add(BRepAdaptor_Curve(edge), 0.0, box);
+        }
+        for (TopExp_Explorer ex(doc->all, TopAbs_VERTEX); ex.More(); ex.Next()) {
+            box.Add(BRep_Tool::Pnt(TopoDS::Vertex(ex.Current())));
+        }
         if (box.IsVoid()) {
             delete doc;
             gLastError = "The file contains no geometry.";
@@ -255,6 +444,7 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
         box.Get(out_info->bbox_min[0], out_info->bbox_min[1], out_info->bbox_min[2],
                 out_info->bbox_max[0], out_info->bbox_max[1], out_info->bbox_max[2]);
         doc->diagonal = std::sqrt(box.SquareExtent());
+        if (const char *forced = std::getenv("PVK_DIAGONAL")) doc->diagonal = std::atof(forced); // for comparing two ways of loading
 
         NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> solids, faces;
         TopExp::MapShapes(doc->all, TopAbs_SOLID, solids);
@@ -271,10 +461,46 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
             ++instances;
             TopoDS_Shape part = XCAFDoc_ShapeTool::GetShape(ex.Current().RefLabel);
             if (part.IsNull() || !seenParts.insert(part.TShape().get()).second) continue;
-            uint32_t count = 0;
-            for (TopExp_Explorer fx(part, TopAbs_FACE); fx.More(); fx.Next()) ++count;
-            doc->parts.push_back(part);
-            doc->partFaces.push_back(count);
+            Part entry;
+            entry.shape = part;
+            for (TopExp_Explorer fx(part, TopAbs_FACE); fx.More(); fx.Next()) ++entry.faceCount;
+            doc->partOf.emplace(part.TShape().get(), doc->parts.size());
+            doc->parts.push_back(entry);
+        }
+
+        // The bodies left for us to repair, and where each stands in the parts.
+        std::unordered_map<const void *, int> repairOf;
+        for (Repair &repair : noted) {
+            if (repairOf.emplace(repair.shape.TShape().get(), (int)doc->repairs.size()).second) {
+                doc->repairs.push_back(std::move(repair));
+            }
+        }
+        for (Part &part : doc->parts) findPieces(part.shape, repairOf, part);
+        // Two bodies that share a face, an edge or a point must not be repaired at the
+        // same time (the repair writes into them): such bodies get one group.
+        {
+            std::vector<int> parent(doc->repairs.size());
+            for (size_t i = 0; i < parent.size(); ++i) parent[i] = (int)i;
+            auto root = [&](int i) {
+                while (parent[i] != i) i = parent[i] = parent[parent[i]];
+                return i;
+            };
+            std::unordered_map<const void *, int> owner;
+            std::vector<bool> used(doc->repairs.size(), false);
+            for (const Part &part : doc->parts) {
+                for (const Piece &piece : part.pieces) used[piece.repair] = true;
+            }
+            for (size_t i = 0; i < doc->repairs.size(); ++i) {
+                if (!used[i]) continue;
+                NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> inside;
+                TopExp::MapShapes(doc->repairs[i].shape, inside, false, false);
+                for (int k = 1; k <= inside.Extent(); ++k) {
+                    if (inside(k).ShapeType() == TopAbs_FACE) ++doc->repairs[i].faces;
+                    const auto first = owner.emplace(inside(k).TShape().get(), (int)i);
+                    if (!first.second) parent[root((int)i)] = root(first.first->second);
+                }
+            }
+            for (size_t i = 0; i < doc->repairs.size(); ++i) doc->repairs[i].group = root((int)i);
         }
 
         out_info->read_seconds = t1 - t0;
@@ -310,14 +536,77 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
         BRep_Builder builder;
         builder.MakeCompound(batch);
         uint32_t batchFaces = 0;
+        const size_t firstPart = doc->nextPart;
         while (doc->nextPart < doc->parts.size() &&
                (face_budget == 0 || batchFaces == 0 || batchFaces < face_budget)) {
-            builder.Add(batch, doc->parts[doc->nextPart]);
-            batchFaces += doc->partFaces[doc->nextPart];
+            batchFaces += doc->parts[doc->nextPart].faceCount;
             ++doc->nextPart;
         }
         const bool done = doc->nextPart >= doc->parts.size();
         if (out_done) *out_done = done ? 1 : 0;
+
+        // The batch's bodies are repaired first, on all cores: one task per group
+        // of bodies that share something, the largest groups first.
+        {
+            occ::handle<Progress> repairing = new Progress(progress, context, 1);
+            std::unordered_map<int, std::vector<int>> byGroup;
+            for (size_t p = firstPart; p < doc->nextPart; ++p) {
+                for (const Piece &piece : doc->parts[p].pieces) {
+                    Repair &repair = doc->repairs[piece.repair];
+                    if (repair.done) continue;
+                    std::vector<int> &group = byGroup[repair.group];
+                    if (std::find(group.begin(), group.end(), piece.repair) == group.end()) group.push_back(piece.repair);
+                }
+            }
+            std::vector<std::vector<int>> tasks;
+            for (auto &entry : byGroup) tasks.push_back(std::move(entry.second));
+            // The largest first: the batch is done when its largest body is, so that one must not start last.
+            auto work = [&](const std::vector<int> &task) {
+                uint64_t faces = 0;
+                for (int index : task) faces += doc->repairs[index].faces;
+                return faces;
+            };
+            std::sort(tasks.begin(), tasks.end(), [&](const std::vector<int> &a, const std::vector<int> &b) {
+                const uint64_t fa = work(a), fb = work(b);
+                return fa != fb ? fa > fb : a.front() < b.front();
+            });
+            // One share of the progress for each task, handed out here: the tasks run on other threads.
+            Message_ProgressScope whole(repairing->Start(), "repair", (double)std::max<size_t>(tasks.size(), 1));
+            std::vector<Message_ProgressRange> shares;
+            shares.reserve(tasks.size());
+            for (size_t t = 0; t < tasks.size(); ++t) shares.push_back(whole.Next());
+            const bool debug = std::getenv("PVK_DEBUG") != nullptr;
+            std::vector<double> seconds(tasks.size(), 0);
+            const double started = now();
+            OSD_Parallel::For(0, (int)tasks.size(), [&](int t) {
+                const double from = now();
+                Message_ProgressScope share(shares[t], nullptr, (double)tasks[t].size());
+                for (int index : tasks[t]) {
+                    if (!share.More()) return;
+                    repair(doc->repairs[index], share.Next());
+                }
+                seconds[t] = now() - from;
+            });
+            if (debug && !tasks.empty()) {
+                double sum = 0, longest = 0;
+                size_t most = 0;
+                for (size_t t = 0; t < tasks.size(); ++t) {
+                    sum += seconds[t];
+                    longest = std::max(longest, seconds[t]);
+                    most = std::max(most, tasks[t].size());
+                }
+                std::fprintf(stderr, "  repair: %zu bodies in %zu tasks (largest task %zu bodies), %.2f s of work, longest task %.2f s, took %.2f s\n",
+                             doc->repairs.size(), tasks.size(), most, sum, longest, now() - started);
+            }
+            if (repairing->Cancelled()) {
+                doc->nextPart = firstPart;
+                return PVK_ERR_CANCELLED;
+            }
+        }
+        for (size_t p = firstPart; p < doc->nextPart; ++p) {
+            for (const Piece &piece : doc->parts[p].pieces) builder.Add(batch, doc->repairs[piece.repair].fixed);
+            for (const TopoDS_Face &face : doc->parts[p].loose) builder.Add(batch, face);
+        }
         IMeshTools_Parameters params;
         params.Deflection = std::max(doc->diagonal * relative_deflection, 1e-6);
         params.Angle = angular_deflection;
@@ -345,11 +634,12 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
                 }
             }
             if (meshing->Cancelled()) {
-                // Parts are taken again from the start by a later call.
-                doc->nextPart = 0;
+                // The batch is taken again by a later call.
+                doc->nextPart = firstPart;
                 return PVK_ERR_CANCELLED;
             }
         }
+        for (size_t p = firstPart; p < doc->nextPart; ++p) doc->parts[p].ready = true;
         const double t1 = now();
 
         // Pass 1: list every face of every part instance, with its colour.
@@ -363,13 +653,19 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
             if (!node.Style.IsVisible()) continue;
             TopoDS_Shape part = XCAFDoc_ShapeTool::GetShape(node.RefLabel);
             if (part.IsNull()) continue;
+            const auto known = doc->partOf.find(part.TShape().get());
+            if (known == doc->partOf.end() || !doc->parts[known->second].ready) continue;
+            std::vector<DrawnFace> drawn;
+            drawnFaces(doc->parts[known->second], doc->repairs, drawn);
+            // The part as this label has it may stand elsewhere than the one first met.
+            const TopLoc_Location partMove = part.Location() * doc->parts[known->second].shape.Location().Inverted();
             FaceColorMap colors;
             collectFaceColors(node.RefLabel, node.Style, colors);
             const uint32_t partColor =
                 node.Style.IsSetColorSurf() ? packColor(node.Style.GetColorSurfRGBA()) : kDefaultColor;
             const gp_Trsf placement = node.Location.Transformation();
-            for (TopExp_Explorer fx(part, TopAbs_FACE); fx.More(); fx.Next()) {
-                const TopoDS_Face &face = TopoDS::Face(fx.Current());
+            for (const DrawnFace &each : drawn) {
+                const TopoDS_Face face = TopoDS::Face(each.face.Moved(partMove));
                 TopLoc_Location loc;
                 const occ::handle<Poly_Triangulation> &tri = BRep_Tool::Triangulation(face, loc);
                 if (tri.IsNull() || tri->NbTriangles() == 0) {
@@ -391,7 +687,7 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
                 item.face = face;
                 item.placement = placement;
                 item.color = partColor;
-                colors.Find(face, item.color);
+                if (!each.original.IsNull()) colors.Find(each.original.Moved(partMove), item.color);
                 item.vertexOffset = vertexCount;
                 item.indexOffset = indexCount;
                 vertexCount += (uint32_t)tri->NbNodes();
