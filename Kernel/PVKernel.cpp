@@ -33,6 +33,7 @@
 #include <Standard_Version.hxx>
 #include <NCollection_Sequence.hxx>
 #include <TDF_Label.hxx>
+#include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -356,6 +357,10 @@ struct pvk_doc {
     std::unordered_map<const void *, size_t> partOf; // by the part's shape
     // The bodies the reader left unrepaired (none for IGES, or when the reader repaired them itself).
     std::vector<Repair> repairs;
+    // The assembly's tree (pvk_tree): its places, their names, and each place's number by its path in the document.
+    std::vector<pvk_node> tree;
+    std::vector<std::string> names;
+    std::unordered_map<std::string, int32_t> placeOf;
     // What can be made at the same time: parts that share nothing. Parts that share a
     // body, a face, an edge or a point are one task (repairing and tessellating write
     // into them). The largest first: the whole is done when its largest part is.
@@ -593,6 +598,37 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
             }
         }
         for (Part &part : doc->parts) findPieces(part.shape, repairOf, part);
+        // The assembly's tree: every place in the order of the file, a sub-assembly before what it holds.
+        {
+            std::vector<int32_t> above; // the place open at each depth
+            for (XCAFPrs_DocumentExplorer ex(document, XCAFPrs_DocumentExplorerFlags_NoStyle); ex.More(); ex.Next()) {
+                const XCAFPrs_DocumentNode &node = ex.Current();
+                const int depth = ex.CurrentDepth();
+                above.resize((size_t)std::max(depth, 0) + 1, -1);
+                pvk_node place;
+                place.parent = depth > 0 ? above[(size_t)depth - 1] : -1;
+                place.is_part = node.IsAssembly ? 0 : 1;
+                place.name = nullptr;
+                // The part's own name; failing that, the name of its place.
+                std::string name;
+                for (const TDF_Label &label : {node.RefLabel, node.Label}) {
+                    occ::handle<TDataStd_Name> attribute;
+                    if (!name.empty() || label.IsNull() || !label.FindAttribute(TDataStd_Name::GetID(), attribute)) continue;
+                    const TCollection_ExtendedString &text = attribute->Get();
+                    std::vector<char> utf8((size_t)text.LengthOfCString() + 1, 0);
+                    Standard_PCharacter into = utf8.data();
+                    text.ToUTF8CString(into);
+                    name = utf8.data();
+                }
+                const int32_t index = (int32_t)doc->tree.size();
+                above[(size_t)depth] = index;
+                doc->tree.push_back(place);
+                doc->names.push_back(name);
+                doc->placeOf.emplace(node.Id.ToCString(), index);
+            }
+            for (size_t i = 0; i < doc->tree.size(); ++i) doc->tree[i].name = doc->names[i].c_str();
+        }
+
         // What can be made at the same time: parts that share nothing (see `tasks`).
         {
             std::vector<size_t> parent(doc->parts.size());
@@ -716,6 +752,7 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
 
         // Pass 1: list every face of every part instance, with its colour.
         std::vector<FaceInstance> items;
+        std::vector<pvk_range> ranges;
         uint32_t vertexCount = 0, indexCount = 0, missing = 0;
         for (XCAFPrs_DocumentExplorer ex(doc->document, XCAFPrs_DocumentExplorerFlags_OnlyLeafNodes);
              ex.More(); ex.Next()) {
@@ -734,6 +771,7 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
             const uint32_t partColor =
                 node.Style.IsSetColorSurf() ? packColor(node.Style.GetColorSurfRGBA()) : kDefaultColor;
             const gp_Trsf placement = node.Location.Transformation();
+            const uint32_t firstIndex = indexCount;
             for (const DrawnFace &each : drawn) {
                 const TopoDS_Face face = TopoDS::Face(each.face.Moved(partMove));
                 TopLoc_Location loc;
@@ -763,6 +801,10 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
                 vertexCount += (uint32_t)tri->NbNodes();
                 indexCount += (uint32_t)tri->NbTriangles() * 3;
                 items.push_back(item);
+            }
+            if (indexCount > firstIndex) {
+                const auto place = doc->placeOf.find(node.Id.ToCString());
+                ranges.push_back({place == doc->placeOf.end() ? -1 : place->second, firstIndex, indexCount - firstIndex});
             }
         }
 
@@ -832,6 +874,11 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
         }
         const double t2 = now();
 
+        out_mesh->ranges = (pvk_range *)std::malloc(std::max<size_t>(ranges.size(), 1) * sizeof(pvk_range));
+        if (out_mesh->ranges) {
+            std::memcpy(out_mesh->ranges, ranges.data(), ranges.size() * sizeof(pvk_range));
+            out_mesh->range_count = (uint32_t)ranges.size();
+        }
         out_mesh->vertices = vertices;
         out_mesh->indices = indices;
         out_mesh->vertex_count = vertexCount;
@@ -855,9 +902,15 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
     }
 }
 
+const pvk_node *pvk_tree(const pvk_doc *doc, int32_t *out_count) {
+    if (out_count) *out_count = doc ? (int32_t)doc->tree.size() : 0;
+    return doc && !doc->tree.empty() ? doc->tree.data() : nullptr;
+}
+
 void pvk_mesh_free(pvk_mesh *mesh) {
     std::free(mesh->vertices);
     std::free(mesh->indices);
+    std::free(mesh->ranges);
     std::memset(mesh, 0, sizeof(*mesh));
 }
 

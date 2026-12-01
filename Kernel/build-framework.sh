@@ -39,7 +39,7 @@ mkdir -p "$OUT/obj"
     -fvisibility=hidden -fvisibility-inlines-hidden ${PVK_DEFINES:-} \
     -I"$INSTALL/include/opencascade"
 
-printf '_pvk_version\n_pvk_last_error\n_pvk_open\n_pvk_tessellate\n_pvk_mesh_free\n_pvk_close\n' \
+printf '_pvk_version\n_pvk_last_error\n_pvk_open\n_pvk_tessellate\n_pvk_tree\n_pvk_mesh_free\n_pvk_close\n' \
     > "$OUT/obj/exports.txt"
 
 LIBS=()

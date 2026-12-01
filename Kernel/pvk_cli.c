@@ -47,13 +47,27 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(stderr, "  after open: now %.0f MB, peak %.0f MB\n", cur_mb(), peak_mb());
+    {   // The assembly's tree: how many places, how many of them parts; with PVK_TREE, each by name.
+        int32_t count = 0;
+        const pvk_node *tree = pvk_tree(doc, &count);
+        int parts = 0;
+        for (int i = 0; i < count; ++i) parts += tree[i].is_part;
+        fprintf(stderr, "  tree: %d places, %d of them parts\n", count, parts);
+        if (getenv("PVK_TREE")) {
+            for (int i = 0; i < count; ++i) {
+                int depth = 0;
+                for (int up = tree[i].parent; up >= 0; up = tree[up].parent) ++depth;
+                fprintf(stderr, "  %*s%s %s\n", depth * 2, "", tree[i].is_part ? "-" : "+", tree[i].name);
+            }
+        }
+    }
     // Piece by piece, as the app takes it; what was made is summed up in a few
     // numbers that must not change when only the way of making it does.
     const unsigned budget = getenv("PVK_BUDGET") ? (unsigned)atoi(getenv("PVK_BUDGET"))
                           : info.face_count / 8 > 1500 ? info.face_count / 8 : 1500;
     const double angle = getenv("PVK_ANGLE") ? atof(getenv("PVK_ANGLE")) : 0.35;
     unsigned histogram[64] = {0};
-    unsigned triangles = 0, vertices = 0, instances = 0, missing = 0, pieces = 0, firstTriangles = 0;
+    unsigned triangles = 0, vertices = 0, instances = 0, missing = 0, pieces = 0, firstTriangles = 0, ranged = 0, unplaced = 0;
     double tFirst = 0;
     int done = 0;
     while (!done) {
@@ -78,12 +92,17 @@ int main(int argc, char **argv) {
         vertices += piece.vertex_count;
         instances += piece.face_instance_count;
         missing = piece.faces_without_mesh;
+        for (unsigned i = 0; i < piece.range_count; ++i) {
+            ranged += piece.ranges[i].index_count / 3;
+            if (piece.ranges[i].node < 0) ++unplaced;
+        }
         pvk_mesh_free(&piece);
     }
     const double tAll = now() - t0;
     fprintf(stderr, "  after all pieces: now %.0f MB, peak %.0f MB\n", cur_mb(), peak_mb());
     malloc_zone_pressure_relief(NULL, 0);
     fprintf(stderr, "  after giving free memory back: now %.0f MB\n", cur_mb());
+    if (ranged != triangles || unplaced) fprintf(stderr, "  RANGES: %u of %u triangles are in a part's range, %u ranges without a place\n", ranged, triangles, unplaced);
     unsigned long long colours = 1469598103934665603ULL;
     for (int i = 0; i < 64; ++i) colours = (colours ^ histogram[i]) * 1099511628211ULL;
     printf("%-28s diagonal %.4f | face instances %u | vertices %u | colours %016llx\n", name,

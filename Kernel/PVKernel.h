@@ -50,6 +50,22 @@ typedef struct {
     double bbox_max[3];
 } pvk_doc_info;
 
+// One place in the assembly's tree: a sub-assembly, or a part where it stands
+// (the same part placed twice is two of these). In the order of the file, a
+// sub-assembly before what it holds.
+typedef struct {
+    int32_t parent;   // the place it belongs to, by number; -1 at the top
+    int32_t is_part;  // 1: a part, with surfaces; 0: a sub-assembly
+    const char *name; // as the file names it, UTF-8, may be empty; lives as long as the document
+} pvk_node;
+
+// The triangles of one part in a mesh: `index_count` indices from `first_index` on.
+typedef struct {
+    int32_t node; // which place of the tree (see pvk_tree)
+    uint32_t first_index;
+    uint32_t index_count;
+} pvk_range;
+
 // One flat triangle soup for the parts handed over by one call, already
 // placed in assembly coordinates. Vertices are interleaved: position (3 floats), normal
 // (3 floats, of the exact surface; all zero where none could be worked out), colour (4 bytes RGBA, as the screen takes them; alpha 0 where
@@ -62,6 +78,8 @@ typedef struct {
     uint32_t triangle_count;
     uint32_t face_instance_count;
     uint32_t faces_without_mesh; // faces the tessellator could not triangulate, in the whole document (last piece only)
+    pvk_range *ranges;           // which triangles are which part's: every triangle is in one range
+    uint32_t range_count;
     double mesh_seconds;         // waiting for the parts of this piece (repair and tessellation)
     double extract_seconds;      // normals + copying into the buffers
 } pvk_mesh;
@@ -93,6 +111,10 @@ PVK_EXPORT pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection,
                                      double angular_deflection, uint32_t face_budget,
                                      pvk_progress progress, void *context,
                                      pvk_mesh *out_mesh, int *out_done);
+
+// The assembly's tree as the file has it: `*out_count` places. Known as soon
+// as the document is open. Lives as long as the document.
+PVK_EXPORT const pvk_node *pvk_tree(const pvk_doc *doc, int32_t *out_count);
 
 PVK_EXPORT void pvk_mesh_free(pvk_mesh *mesh);
 PVK_EXPORT void pvk_close(pvk_doc *doc);

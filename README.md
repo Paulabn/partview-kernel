@@ -11,7 +11,7 @@ This repository holds everything needed to build that framework yourself: the in
 | Open CASCADE Technology 8.0.2 | <https://github.com/Open-Cascade-SAS/OCCT>, tag `V8_0_2` (commit `83f9abe9477af36e4ca218e1468068aed052779f`), **unmodified** | GNU LGPL 2.1 with the Open CASCADE exception |
 | `Kernel/PVKernel.h`, `Kernel/PVKernel.cpp` | this repository | GNU LGPL 2.1 with the Open CASCADE exception |
 
-Only the OpenCascade toolkits a viewer needs are built (`TKDESTEP`, `TKDEIGES`, `TKXCAF`, `TKMesh`, `TKShHealing` and what they depend on), as static libraries, and linked with `PVKernel.cpp` into one dynamic library. The framework exports six C functions, declared in `Kernel/PVKernel.h`, and nothing else. The app sees only those.
+Only the OpenCascade toolkits a viewer needs are built (`TKDESTEP`, `TKDEIGES`, `TKXCAF`, `TKMesh`, `TKShHealing` and what they depend on), as static libraries, and linked with `PVKernel.cpp` into one dynamic library. The framework exports seven C functions, declared in `Kernel/PVKernel.h`, and nothing else. The app sees only those.
 
 ## Building it
 
@@ -38,7 +38,7 @@ OpenCascade's STEP reader repairs every body right after building it (curves mis
 
 ## Using your own build in the app
 
-`PVKernel.framework` sits in the app's `Frameworks` folder, apart from the app's own code. A build of yours with the same six functions can take its place: replace the framework inside the app and sign the app again with your own developer identity. The interface in `PVKernel.h` is all the app relies on.
+`PVKernel.framework` sits in the app's `Frameworks` folder, apart from the app's own code. A build of yours with the same seven functions can take its place: replace the framework inside the app and sign the app again with your own developer identity. The interface in `PVKernel.h` is all the app relies on.
 
 ## Licence
 
