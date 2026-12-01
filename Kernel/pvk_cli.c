@@ -3,6 +3,7 @@
 #include "PVKernel.h"
 
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,7 +67,7 @@ int main(int argc, char **argv) {
             tFirst = now() - t0;
             firstTriangles = piece.triangle_count;
         }
-        if (getenv("PVK_PIECES")) fprintf(stderr, "  piece %u at %.2f s: %u triangles\n", pieces, now() - t0, piece.triangle_count);
+        if (getenv("PVK_PIECES")) fprintf(stderr, "  piece %u at %.2f s: %u triangles, now %.0f MB, peak %.0f MB\n", pieces, now() - t0, piece.triangle_count, cur_mb(), peak_mb());
         const unsigned char *v = (const unsigned char *)piece.vertices;
         for (unsigned i = 0; i < piece.vertex_count; ++i) {
             unsigned c;
@@ -81,6 +82,8 @@ int main(int argc, char **argv) {
     }
     const double tAll = now() - t0;
     fprintf(stderr, "  after all pieces: now %.0f MB, peak %.0f MB\n", cur_mb(), peak_mb());
+    malloc_zone_pressure_relief(NULL, 0);
+    fprintf(stderr, "  after giving free memory back: now %.0f MB\n", cur_mb());
     unsigned long long colours = 1469598103934665603ULL;
     for (int i = 0; i < 64; ++i) colours = (colours ^ histogram[i]) * 1099511628211ULL;
     printf("%-28s diagonal %.4f | face instances %u | vertices %u | colours %016llx\n", name,

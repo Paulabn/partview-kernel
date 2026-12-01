@@ -8,6 +8,7 @@
 #include <BRepBndLib.hxx>
 #include <BRepLib_ToolTriangulatedShape.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <BndLib_Add3dCurve.hxx>
@@ -119,8 +120,12 @@ private:
     double myLast = 0;
 };
 
-// How many faces go into one tessellator call (see pvk_tessellate).
-const size_t kFacesPerMeshCall = 1000;
+// How many faces go into one tessellator call. The tessellator keeps about
+// 110 KB of working memory per face until its call returns, and every core
+// has a call of its own running: measured on an iPad with eight cores, a
+// 50 MB assembly peaked at 1.2 GB with 1,000 faces per call. The size of the
+// calls makes no difference to the time.
+const size_t kFacesPerMeshCall = 100;
 
 // A part with no colour in the file: alpha 0, which the app reads as "no
 // colour of its own" and draws in the material the person chose. The grey is
@@ -284,6 +289,7 @@ struct Part {
     std::vector<Piece> pieces;
     std::vector<TopoDS_Face> loose;
     bool ready = false; // repaired and tessellated (written by the making thread, read under the document's lock)
+    bool alone = true;  // shares nothing with another part: its task is this part only
 };
 
 void findPieces(const TopoDS_Shape &shape, const std::unordered_map<const void *, int> &repairOf, Part &part) {
@@ -621,6 +627,9 @@ pvk_status pvk_open(const char *path, pvk_progress progress, void *context,
             std::vector<std::vector<size_t>> sorted;
             for (size_t i : order) sorted.push_back(std::move(doc->tasks[i]));
             doc->tasks = std::move(sorted);
+            for (const std::vector<size_t> &task : doc->tasks) {
+                for (size_t index : task) doc->parts[index].alone = task.size() == 1;
+            }
         }
 
         out_info->read_seconds = t1 - t0;
@@ -805,6 +814,22 @@ pvk_status pvk_tessellate(pvk_doc *doc, double relative_deflection, double angul
                 out[2] = item.vertexOffset + (uint32_t)(c - 1);
             }
         });
+        // What has been handed over is not needed again: its triangles go, and the repaired
+        // bodies with them. (A part that shares something with another may still be read by
+        // the thread that makes the other; those are left until the document is closed.)
+        for (size_t index = 0; index < doc->parts.size(); ++index) {
+            Part &part = doc->parts[index];
+            if (!fresh[index] || !part.alone) continue;
+            for (const Piece &piece : part.pieces) {
+                Repair &repair = doc->repairs[piece.repair];
+                if (!repair.fixed.IsNull()) BRepTools::Clean(repair.fixed, true);
+                repair.fixed.Nullify();
+                repair.origin.clear();
+            }
+            for (const TopoDS_Face &face : part.loose) BRepTools::Clean(face, true);
+            part.pieces.clear();
+            part.loose.clear();
+        }
         const double t2 = now();
 
         out_mesh->vertices = vertices;
