@@ -69,6 +69,7 @@ int main(int argc, char **argv) {
     unsigned histogram[64] = {0};
     unsigned triangles = 0, vertices = 0, instances = 0, missing = 0, pieces = 0, firstTriangles = 0, ranged = 0, unplaced = 0;
     double tFirst = 0;
+    unsigned normalsOff = 0, normalsAgainst = 0, normalsNone = 0;
     int done = 0;
     while (!done) {
         pvk_mesh piece;
@@ -88,6 +89,62 @@ int main(int argc, char **argv) {
             memcpy(&c, v + (size_t)i * PVK_VERTEX_STRIDE + 24, 4);
             histogram[(c * 2654435761u) >> 26]++;
         }
+        if (getenv("PVK_BOXES")) {
+            // Where each part lies: parts in the same place show as boxes that are the same.
+            int32_t count = 0;
+            const pvk_node *tree = pvk_tree(doc, &count);
+            for (unsigned r = 0; r < piece.range_count; ++r) {
+                float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
+                for (unsigned i = 0; i < piece.ranges[r].index_count; ++i) {
+                    float p[3];
+                    memcpy(p, v + (size_t)piece.indices[piece.ranges[r].first_index + i] * PVK_VERTEX_STRIDE, 12);
+                    for (int k = 0; k < 3; ++k) { if (p[k] < low[k]) low[k] = p[k]; if (p[k] > high[k]) high[k] = p[k]; }
+                }
+                int32_t node = piece.ranges[r].node;
+                fprintf(stderr, "  BOX %8.2f %8.2f %8.2f .. %8.2f %8.2f %8.2f  %s\n", low[0], low[1], low[2], high[0], high[1], high[2],
+                        node >= 0 && node < count ? tree[node].name : "?");
+            }
+        }
+        if (getenv("PVK_NORMALS")) {
+            // How well the surface directions agree with the triangles they belong to:
+            // on a properly tessellated surface the two differ by less than the angle asked for.
+            for (unsigned r = 0; r < piece.range_count; ++r) {
+                unsigned off = 0, against = 0, none = 0, all = piece.ranges[r].index_count / 3;
+                double offArea = 0, area = 0;
+                for (unsigned t = 0; t < all; ++t) {
+                    float p[3][3], d[3][3];
+                    for (int k = 0; k < 3; ++k) {
+                        unsigned index = piece.indices[piece.ranges[r].first_index + t * 3 + k];
+                        memcpy(p[k], v + (size_t)index * PVK_VERTEX_STRIDE, 12);
+                        memcpy(d[k], v + (size_t)index * PVK_VERTEX_STRIDE + 12, 12);
+                    }
+                    double a[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+                    double b[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+                    double n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+                    double length = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    if (length <= 0) continue;
+                    area += length / 2;
+                    int bad = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        double size = sqrt(d[k][0] * d[k][0] + d[k][1] * d[k][1] + d[k][2] * d[k][2]);
+                        if (size < 0.5) { bad |= 4; continue; }
+                        double agree = (n[0] * d[k][0] + n[1] * d[k][1] + n[2] * d[k][2]) / length / size;
+                        if (agree < -0.7) bad |= 2; else if (agree < 0.7) bad |= 1;
+                    }
+                    if (bad & 1) { ++off; offArea += length / 2; }
+                    if (bad & 2) ++against;
+                    if (bad & 4) ++none;
+                }
+                normalsOff += off; normalsAgainst += against; normalsNone += none;
+                if (off || against || none) {
+                    int32_t count = 0;
+                    const pvk_node *tree = pvk_tree(doc, &count);
+                    int32_t node = piece.ranges[r].node;
+                    fprintf(stderr, "  NORMALS %-40s %u triangles: %u off by more than 45 degrees (%.0f%% of its area), %u the other way round, %u without\n",
+                            node >= 0 && node < count ? tree[node].name : "?", all, off, area > 0 ? 100 * offArea / area : 0, against, none);
+                }
+            }
+        }
         triangles += piece.triangle_count;
         vertices += piece.vertex_count;
         instances += piece.face_instance_count;
@@ -102,6 +159,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "  after all pieces: now %.0f MB, peak %.0f MB\n", cur_mb(), peak_mb());
     malloc_zone_pressure_relief(NULL, 0);
     fprintf(stderr, "  after giving free memory back: now %.0f MB\n", cur_mb());
+    if (getenv("PVK_NORMALS")) fprintf(stderr, "  NORMALS in all: %u triangles off by more than 45 degrees, %u the other way round, %u without, of %u\n", normalsOff, normalsAgainst, normalsNone, triangles);
     if (ranged != triangles || unplaced) fprintf(stderr, "  RANGES: %u of %u triangles are in a part's range, %u ranges without a place\n", ranged, triangles, unplaced);
     unsigned long long colours = 1469598103934665603ULL;
     for (int i = 0; i < 64; ++i) colours = (colours ^ histogram[i]) * 1099511628211ULL;
